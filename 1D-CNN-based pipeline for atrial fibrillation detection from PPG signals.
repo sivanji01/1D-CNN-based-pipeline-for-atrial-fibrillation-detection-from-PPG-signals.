@@ -1,0 +1,209 @@
+import numpy as np
+import pandas as pd
+import os
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import classification_report, confusion_matrix, ConfusionMatrixDisplay
+from scipy.signal import butter, filtfilt
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Conv1D, MaxPooling1D, Flatten, Dense, Dropout, BatchNormalization
+from tensorflow.keras.layers import ReLU, GlobalAveragePooling1D
+from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.regularizers import l2
+
+# ---------------------------
+# FFT FUNCTION
+# ---------------------------
+def compute_fft(segment):
+    fft_vals = np.fft.rfft(segment)
+    fft_mag = np.abs(fft_vals)
+    fft_mag = fft_mag / (np.max(fft_mag) + 1e-6)
+    return fft_mag  # length: 313 for 5s window @125Hz
+
+# ---------------------------
+# Bandpass Filter
+# ---------------------------
+def bandpass_filter(signal, fs, lowcut=0.5, highcut=5, order=4):
+    nyq = 0.5 * fs
+    low = lowcut / nyq
+    high = highcut / nyq
+    b, a = butter(order, [low, high], btype='band')
+    return filtfilt(b, a, signal)
+
+# ---------------------------
+# Load Data WITH FFT OUTPUT
+# ---------------------------
+def load_labeled_data(folder_path, label):
+    all_segments = []
+    all_labels = []
+    fs = 125
+    win_len = fs * 5  # 625 samples
+
+    for filename in os.listdir(folder_path):
+        if filename.endswith(".csv"):
+            file_path = os.path.join(folder_path, filename)
+            df = pd.read_csv(file_path)
+
+            if 'PPG' not in df.columns:
+                continue
+
+            signal = df['PPG'].dropna().values
+
+            if len(signal) < win_len:
+                continue
+
+            # FILTER
+            filtered = bandpass_filter(signal, fs)
+
+            # BASELINE REMOVAL
+            filtered = filtered - np.median(filtered)
+
+            # NORMALIZATION USING IQR
+            q1, q3 = np.percentile(filtered, [25, 75])
+            iqr = q3 - q1
+            normalized = (filtered - np.median(filtered)) / (iqr + 1e-6)
+
+            # WINDOW CREATION (50% overlap)
+            segments = [
+                normalized[i:i+win_len] 
+                for i in range(0, len(normalized) - win_len + 1, win_len // 2)
+            ]
+
+            for seg in segments:
+                # ⚡ FFT AFTER NORMALIZATION
+                fft_mag = compute_fft(seg)
+
+                # STORE FFT AS MODEL INPUT
+                all_segments.append(fft_mag)
+                all_labels.append(label)
+
+    return all_segments, all_labels
+
+
+# ---------------------------
+# Load AF + Non-AF Data
+# ---------------------------
+af_path = r'C:\Users\allur\OneDrive\nitc_project\mimic_perform_af_csv'
+non_af_path = r'C:\Users\allur\OneDrive\nitc_project\mimic_perform_non_af_csv'
+
+af_segments, af_labels = load_labeled_data(af_path, 1)
+non_af_segments, non_af_labels = load_labeled_data(non_af_path, 0)
+
+# Class balancing
+min_samples = min(len(af_segments), len(non_af_segments))
+af_segments = af_segments[:min_samples]
+af_labels = af_labels[:min_samples]
+non_af_segments = non_af_segments[:min_samples]
+non_af_labels = non_af_labels[:min_samples]
+
+segments = af_segments + non_af_segments
+labels = af_labels + non_af_labels
+
+X = np.array(segments)
+y = np.array(labels)
+
+# Reshape for Conv1D: (samples, features, channels)
+X = X.reshape((X.shape[0], X.shape[1], 1))   # (N, 313, 1)
+
+# ---------------------------
+# MODEL ARCHITECTURE (CNN ON FFT)
+# ---------------------------
+def create_high_performance_cnn(input_shape):
+    model = Sequential([
+        Conv1D(64, kernel_size=15, padding='same', input_shape=input_shape, kernel_regularizer=l2(0.001)),
+        BatchNormalization(),
+        ReLU(),
+        MaxPooling1D(pool_size=2),
+        Dropout(0.3),
+
+        Conv1D(128, kernel_size=11, padding='same', kernel_regularizer=l2(0.001)),
+        BatchNormalization(),
+        ReLU(),
+        MaxPooling1D(pool_size=2),
+        Dropout(0.4),
+
+        Conv1D(256, kernel_size=7, padding='same', kernel_regularizer=l2(0.001)),
+        BatchNormalization(),
+        ReLU(),
+        MaxPooling1D(pool_size=2),
+        Dropout(0.5),
+
+        GlobalAveragePooling1D(),
+
+        Dense(128, activation='relu', kernel_regularizer=l2(0.001)),
+        BatchNormalization(),
+        Dropout(0.5),
+
+        Dense(1, activation='sigmoid')
+    ])
+    return model
+
+
+model = create_high_performance_cnn((X.shape[1], 1))
+
+optimizer = Adam(learning_rate=0.0001)
+model.compile(
+    optimizer=optimizer,
+    loss='binary_crossentropy',
+    metrics=['accuracy', tf.keras.metrics.Precision(), tf.keras.metrics.Recall(), tf.keras.metrics.AUC()]
+)
+
+callbacks = [
+    EarlyStopping(monitor='val_auc', patience=10, mode='max', restore_best_weights=True),
+    ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=1e-6),
+    ModelCheckpoint('best_af_fft_model.h5', monitor='val_accuracy', save_best_only=True)
+]
+
+# ---------------------------
+# TRAIN / TEST SPLIT
+# ---------------------------
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42
+)
+
+history = model.fit(
+    X_train, y_train,
+    epochs=50,
+    batch_size=64,
+    validation_split=0.2,
+    callbacks=callbacks,
+    class_weight={0: 1, 1: 1.2},
+    verbose=1
+)
+
+# ---------------------------
+# EVALUATION
+# ---------------------------
+y_pred_prob = model.predict(X_test)
+y_pred = (y_pred_prob > 0.5).astype(int).flatten()
+
+print("\nClassification Report (FFT Input):")
+print(classification_report(y_test, y_pred))
+
+cm = confusion_matrix(y_test, y_pred)
+
+fig, ax = plt.subplots(figsize=(6, 6))
+disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=["Non-AF", "AF"])
+disp.plot(cmap="Blues", values_format="d", ax=ax, colorbar=True)
+plt.title("Confusion Matrix (FFT Input)")
+plt.savefig("confusion_matrix_fft.png", dpi=600)
+plt.show()
+
+# Training Curves
+plt.figure(figsize=(12, 4))
+plt.subplot(1, 2, 1)
+plt.plot(history.history['accuracy'], label='Train')
+plt.plot(history.history['val_accuracy'], label='Val')
+plt.title('Accuracy (FFT Input)')
+plt.legend()
+
+plt.subplot(1, 2, 2)
+plt.plot(history.history['loss'], label='Train')
+plt.plot(history.history['val_loss'], label='Val')
+plt.title('Loss (FFT Input)')
+plt.legend()
+
+plt.tight_layout()
+plt.show()
